@@ -1,0 +1,97 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      SDL_VERSION: "3.4.18"
+      SDL_SHA256: 9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - uses: actions/checkout@v4
+
+      # The whole project is committed as one zip (already trimmed and patched).
+      - name: Unpack project
+        run: |
+          set -e
+          unzip -q MotorStorm-Android.zip
+          test -d MotorStorm-Android/profiles/motorstorm/android
+          grep -q PixelPolicy MotorStorm-Android/profiles/motorstorm/host/motorstorm_gpu_vulkan.cpp
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Android SDK / NDK / CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "ndk;${NDK_VERSION}" "cmake;3.22.1"
+
+      - name: SDL3 source
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/deps" && cd "$RUNNER_TEMP/deps"
+          curl -fL -o sdl.tgz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL3-${SDL_VERSION}.tar.gz" \
+            || curl -fL -o sdl.tgz "https://www.libsdl.org/release/SDL3-${SDL_VERSION}.tar.gz"
+          echo "${SDL_SHA256}  sdl.tgz" | sha256sum -c -
+          tar xzf sdl.tgz
+          test -f "SDL3-${SDL_VERSION}/CMakeLists.txt"
+
+      - name: FFmpeg arm64 (PPSSPP static build)
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/hrydgard/ppsspp-ffmpeg.git "$RUNNER_TEMP/deps/ppsspp-ffmpeg"
+          R="$RUNNER_TEMP/deps/ppsspp-ffmpeg/android/arm64"
+          for l in avformat avcodec swresample swscale avutil; do
+            test -f "$R/lib/lib$l.a" || { echo "missing lib$l.a"; ls "$R" "$R/lib" || true; exit 1; }
+          done
+          test -f "$R/include/libavcodec/avcodec.h"
+          echo "FFMPEG_ROOT=$R" >> "$GITHUB_ENV"
+
+      - name: DXC with SPIR-V (Linux)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/dxc" && cd "$RUNNER_TEMP/dxc"
+          gh release download --repo microsoft/DirectXShaderCompiler --pattern 'linux_dxc_*.tar.gz'
+          tar xzf linux_dxc_*.tar.gz
+          chmod +x bin/dxc
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          ./bin/dxc --version
+          ./bin/dxc -help | grep -q -- "-spirv" || { echo "this dxc has no SPIR-V support"; exit 1; }
+          echo "DXC=$PWD/bin/dxc" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        run: |
+          gradle -p MotorStorm-Android/profiles/motorstorm/android assembleDebug --console=plain \
+            -PsdlSource="$RUNNER_TEMP/deps/SDL3-${SDL_VERSION}" \
+            -PffmpegRoot="$FFMPEG_ROOT" \
+            -PdxcPath="$DXC"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motorstorm-debug-apk
+          path: MotorStorm-Android/profiles/motorstorm/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload CMake logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmake-logs
+          path: |
+            MotorStorm-Android/profiles/motorstorm/android/app/.cxx/**/CMakeError.log
+            MotorStorm-Android/profiles/motorstorm/android/app/.cxx/**/CMakeOutput.log
+          if-no-files-found: ignore
